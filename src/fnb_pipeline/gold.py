@@ -72,7 +72,7 @@ def daily_venue_revenue(order_enriched: DataFrame, venues: DataFrame) -> DataFra
         F.round(F.sum("gross_profit"), 2).alias("gross_profit"),
         F.round(F.sum("net_revenue") / F.countDistinct("order_id"), 2).alias("avg_ticket"),
     )
-    window = Window.partitionBy("venue_id").orderBy("order_date")
+    window = Window.partitionBy("venue_id").orderBy(F.unix_date("order_date"))
     result = (
         daily.withColumn("prev_day_revenue", F.round(F.lag("net_revenue").over(window), 2))
         .withColumn(
@@ -86,7 +86,7 @@ def daily_venue_revenue(order_enriched: DataFrame, venues: DataFrame) -> DataFra
         )
         .withColumn(
             "revenue_7d_rolling",
-            F.round(F.sum("net_revenue").over(window.rowsBetween(-6, 0)), 2),
+            F.round(F.sum("net_revenue").over(window.rangeBetween(-6, 0)), 2),
         )
     )
     return _attach_venue(result, venues).select(
