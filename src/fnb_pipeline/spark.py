@@ -13,6 +13,7 @@ def build_spark(
     shuffle_partitions: int | None = None,
 ) -> SparkSession:
     """Create (or get) a local SparkSession with sane defaults."""
+    os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
     master = master or os.getenv("SPARK_MASTER", "local[*]")
     if shuffle_partitions is None:
         shuffle_partitions = int(os.getenv("SPARK_SHUFFLE_PARTITIONS", "8"))
