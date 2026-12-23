@@ -35,3 +35,8 @@ class PipelineConfig:
 
     def with_data_dir(self, data_dir: str | Path) -> PipelineConfig:
         return replace(self, data_dir=Path(data_dir).expanduser().resolve())
+
+
+def get_config() -> PipelineConfig:
+    """Return pipeline config from environment variables."""
+    return PipelineConfig.from_env()
