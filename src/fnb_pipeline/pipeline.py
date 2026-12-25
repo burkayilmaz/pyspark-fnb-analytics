@@ -40,6 +40,7 @@ def run_lakehouse(
 
     return {
         "data_dir": str(config.data_dir),
+        "storage_format": config.storage_format,
         "counts": counts,
         "elapsed_seconds": elapsed,
     }

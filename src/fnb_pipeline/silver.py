@@ -1,7 +1,8 @@
 """Silver layer: clean, deduplicate, validate and quarantine bronze data.
 
-Valid rows are written to Parquet (orders/order_items partitioned by year/month). Invalid rows
-are not silently dropped: they go to ``silver/_rejected/`` with a ``rejection_reason`` column.
+Valid rows are written as Parquet (default) or Delta tables (orders/order_items partitioned
+by year/month). Invalid rows are not silently dropped: they go to ``silver/_rejected/`` with
+a ``rejection_reason`` column.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from fnb_pipeline.config import PipelineConfig, get_config
+from fnb_pipeline.storage import merge_into_table, read_table, write_table
 
 logger = logging.getLogger(__name__)
 
@@ -295,14 +297,14 @@ def _read_bronze(spark: SparkSession, config: PipelineConfig, table: str) -> Dat
         raise FileNotFoundError(
             f"Missing bronze table {path}. Run the bronze layer before silver."
         )
-    return spark.read.parquet(str(path))
+    return read_table(spark, path, config)
 
 
 def build_silver(
     spark: SparkSession,
     config: PipelineConfig | None = None,
 ) -> dict[str, int]:
-    """Clean bronze tables and write silver + rejected Parquet datasets."""
+    """Clean bronze tables and write silver + rejected datasets in the configured format."""
     config = config or get_config()
 
     venues = clean_venues(_read_bronze(spark, config, "venues")).cache()
@@ -330,21 +332,29 @@ def build_silver(
         "venues_valid": venues.count(),
     }
 
-    orders_valid.write.mode("overwrite").partitionBy("order_year", "order_month").parquet(
-        str(config.silver_dir / "orders")
+    merge_into_table(
+        spark,
+        orders_valid,
+        config.silver_dir / "orders",
+        config,
+        keys=["order_id"],
+        partition_by=["order_year", "order_month"],
     )
-    order_items_valid.write.mode("overwrite").partitionBy("order_year", "order_month").parquet(
-        str(config.silver_dir / "order_items")
+    merge_into_table(
+        spark,
+        order_items_valid,
+        config.silver_dir / "order_items",
+        config,
+        keys=["order_id", "line_id"],
+        partition_by=["order_year", "order_month"],
     )
-    menu_valid.write.mode("overwrite").parquet(str(config.silver_dir / "menu_items"))
-    venues.write.mode("overwrite").parquet(str(config.silver_dir / "venues"))
+    merge_into_table(
+        spark, menu_valid, config.silver_dir / "menu_items", config, keys=["item_id"]
+    )
+    merge_into_table(spark, venues, config.silver_dir / "venues", config, keys=["venue_id"])
 
-    orders_rejected.write.mode("overwrite").parquet(
-        str(config.silver_dir / "_rejected" / "orders")
-    )
-    order_items_rejected.write.mode("overwrite").parquet(
-        str(config.silver_dir / "_rejected" / "order_items")
-    )
+    write_table(orders_rejected, config.silver_dir / "_rejected" / "orders", config)
+    write_table(order_items_rejected, config.silver_dir / "_rejected" / "order_items", config)
 
     config.silver_dir.mkdir(parents=True, exist_ok=True)
     (config.silver_dir / "_manifest.json").write_text(

@@ -1,4 +1,4 @@
-"""Bronze layer: ingest raw POS CSVs into typed Parquet with ingestion metadata."""
+"""Bronze layer: ingest raw POS CSVs into typed Parquet/Delta with ingestion metadata."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pyspark.sql import functions as F
 
 from fnb_pipeline.config import PipelineConfig, get_config
 from fnb_pipeline.schemas import RAW_TABLES
+from fnb_pipeline.storage import read_table, write_table
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ def ingest_bronze(
     config: PipelineConfig | None = None,
     run_date: str | date | None = None,
 ) -> dict[str, int]:
-    """Write every raw CSV to ``bronze/<table>`` Parquet with ingest metadata."""
+    """Write every raw CSV to ``bronze/<table>`` with ingest metadata."""
     config = config or get_config()
     if run_date is None:
         run_date = datetime.now(UTC).date()
@@ -47,8 +48,8 @@ def ingest_bronze(
             .withColumn("_source_file", F.lit(filename))
         )
         output_path = config.bronze_dir / table
-        bronze_df.write.mode("overwrite").parquet(str(output_path))
-        counts[table] = spark.read.parquet(str(output_path)).count()
+        write_table(bronze_df, output_path, config)
+        counts[table] = read_table(spark, output_path, config).count()
         logger.info("Bronze %s: %d rows -> %s", table, counts[table], output_path)
 
     manifest = {

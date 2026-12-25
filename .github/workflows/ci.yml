@@ -36,12 +36,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,delta]"
 
       - name: Lint with Ruff
         run: ruff check .
 
-      - name: Run unit and Spark integration tests
+      - name: Run unit and Spark integration tests (Parquet + Delta Lake)
         run: pytest -q
 
       - name: Smoke-test CLI end-to-end on a small dataset
@@ -49,3 +49,13 @@ jobs:
           fnb-pipeline run-all \
             --orders 300 --days 15 --seed 7 --start-date 2026-09-01 \
             --run-date 2026-12-23 --data-dir /tmp/fnb-smoke
+
+      - name: Smoke-test Delta Lake CLI end-to-end
+        run: |
+          fnb-pipeline run-all --format delta \
+            --orders 300 --days 15 --seed 7 --start-date 2026-09-01 \
+            --run-date 2026-12-23 --data-dir /tmp/fnb-delta-smoke
+          fnb-pipeline history silver.orders --format delta \
+            --data-dir /tmp/fnb-delta-smoke --limit 5
+          fnb-pipeline show gold.menu_engineering --version 0 --limit 2 \
+            --format delta --data-dir /tmp/fnb-delta-smoke

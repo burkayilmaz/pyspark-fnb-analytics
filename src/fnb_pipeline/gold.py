@@ -9,6 +9,7 @@ from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from fnb_pipeline.config import PipelineConfig, get_config
+from fnb_pipeline.storage import read_table, write_table
 
 logger = logging.getLogger(__name__)
 
@@ -277,14 +278,14 @@ def _read_silver(spark: SparkSession, config: PipelineConfig, table: str) -> Dat
         raise FileNotFoundError(
             f"Missing silver table {path}. Run the silver layer before gold."
         )
-    return spark.read.parquet(str(path))
+    return read_table(spark, path, config)
 
 
 def build_gold(
     spark: SparkSession,
     config: PipelineConfig | None = None,
 ) -> dict[str, int]:
-    """Compute and write all gold marts to Parquet."""
+    """Compute and write all gold marts in the configured format (Parquet or Delta)."""
     config = config or get_config()
 
     orders = _read_silver(spark, config, "orders")
@@ -306,8 +307,8 @@ def build_gold(
     counts: dict[str, int] = {}
     for name, df in marts.items():
         output_path = config.gold_dir / name
-        df.write.mode("overwrite").parquet(str(output_path))
-        counts[name] = spark.read.parquet(str(output_path)).count()
+        write_table(df, output_path, config)
+        counts[name] = read_table(spark, output_path, config).count()
         logger.info("Gold %s: %d rows -> %s", name, counts[name], output_path)
 
     config.gold_dir.mkdir(parents=True, exist_ok=True)

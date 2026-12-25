@@ -24,8 +24,53 @@ data/gold/hourly_demand/            (venue × weekday × hour)
 data/gold/_manifest.json
 ```
 
-All stages are overwrite-based and deterministic for a fixed generator seed, so the full
-pipeline can be re-run safely on a laptop.
+Parquet is the default table format so the pipeline runs with only `pyspark` installed.
+With `--format delta` (or `FNB_STORAGE_FORMAT=delta`) the same layer code writes and reads
+**Delta Lake** tables at the same paths instead — see [Storage formats](#storage-formats-parquet-and-delta-lake).
+
+## Storage formats: Parquet and Delta Lake
+
+`PipelineConfig.storage_format` is `parquet` (default) or `delta`; it can be set via
+`--format {parquet,delta}` on every CLI command or the `FNB_STORAGE_FORMAT` environment
+variable. Layers never call `.parquet()` directly; they use `storage.py`:
+
+| Helper | Parquet mode | Delta mode |
+|---|---|---|
+| `read_table` | `spark.read.parquet` | `spark.read.format("delta").load` (checks `_delta_log`) |
+| `write_table` | overwrite Parquet | overwrite Delta with `overwriteSchema=true` |
+| `merge_into_table` | overwrite Parquet | `MERGE INTO` when the Delta table exists, otherwise create it |
+
+Which write path each table uses in Delta mode:
+
+| Layer table | Write behaviour | Keys / partitioning |
+|---|---|---|
+| `bronze/*` | overwrite | — |
+| `silver/orders` | **MERGE** (update / insert / source-delete) | key `order_id`, partitioned by `order_year`, `order_month` |
+| `silver/order_items` | **MERGE** (update / insert / source-delete) | key `(order_id, line_id)`, partitioned by `order_year`, `order_month` |
+| `silver/menu_items`, `silver/venues` | **MERGE** (update / insert / source-delete) | key `item_id` / `venue_id` |
+| `silver/_rejected/*` | overwrite | — |
+| `gold/*` | overwrite | — |
+
+The silver MERGE uses `whenMatchedUpdateAll`, `whenNotMatchedInsertAll` and
+`whenNotMatchedBySourceDelete`, so a full pipeline re-run is an exact, idempotent,
+single-version refresh per table: changed rows are updated, new rows are inserted, rows
+removed from the source are deleted. Every run writes one Delta commit per table, and Delta
+retains old Parquet files referenced by the transaction log.
+
+`delta_lake.py` exposes the Delta-specific tooling:
+
+- `resolve_table_path(config, "gold.menu_engineering")` maps `layer.table` (dots become path
+  segments, e.g. `silver._rejected.orders`) under the lake root, rejecting path escapes.
+- `delta_history(spark, path, limit=...)` returns versions with operation, parameters and
+  timestamp (CLI: `fnb-pipeline history <layer.table> --format delta`).
+- `read_delta_version(spark, path, version)` reads a snapshot via `versionAsOf`
+  (CLI: `fnb-pipeline show <layer.table> --version N --format delta`).
+
+Local Delta requires the optional `delta` extra (`delta-spark`, Delta 4.5 on Spark 4.3);
+`build_spark(enable_delta=True)` configures `DeltaSparkSessionExtension` /
+`DeltaCatalog` and resolves the Delta Maven artifacts via `configure_spark_with_delta_pip`.
+Use a separate `--data-dir` (e.g. `data-delta`) for Delta runs so Parquet and Delta files
+are never mixed in one table directory.
 
 ## Synthetic data model
 
@@ -211,6 +256,9 @@ Grain: `venue_id × day_of_week_num × order_hour`. Metrics: `orders_count`,
 | `test_silver.py` | normalization, dedupe, each rejection reason, partitioned build |
 | `test_gold.py` | discount/profit math, window math, 4 menu quadrants, hourly shares, RFM |
 | `test_pipeline.py` | CLI generate + full `run-all` invariants on a generated sample |
+| `test_delta.py` | format config + env, table-name resolution/guards, Delta MERGE update/insert/delete + idempotent re-merge, history + time travel, full `run-all --format delta` rerun with MERGE versions, Delta CLI flags/guards |
 
-The Spark fixture is session-scoped (`local[2]`, 2 shuffle partitions) so the full suite
-runs in seconds on a laptop.
+The Spark fixture is session-scoped (`local[2]`, 2 shuffle partitions) and built through
+`build_spark`, enabling Delta extensions when `delta-spark` is installed. Delta tests are
+skipped automatically without the optional `delta` extra, so the Parquet suite still runs
+in seconds on a laptop.

@@ -8,11 +8,15 @@ import logging
 from collections.abc import Sequence
 
 from fnb_pipeline.bronze import ingest_bronze
-from fnb_pipeline.config import get_config
+from fnb_pipeline.config import STORAGE_FORMATS, PipelineConfig, get_config
+from fnb_pipeline.delta_lake import delta_history, read_delta_version, resolve_table_path
 from fnb_pipeline.gold import build_gold
 from fnb_pipeline.pipeline import run_lakehouse
 from fnb_pipeline.silver import build_silver
 from fnb_pipeline.spark import build_spark
+from fnb_pipeline.storage import read_table
+
+logger = logging.getLogger(__name__)
 
 
 def _add_generator_args(parser: argparse.ArgumentParser) -> None:
@@ -29,6 +33,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Data lake root (defaults to FNB_DATA_DIR or ./data)",
     )
+    common.add_argument(
+        "--format",
+        dest="storage_format",
+        choices=STORAGE_FORMATS,
+        default=None,
+        help="Table format: parquet (default) or delta (defaults to FNB_STORAGE_FORMAT)",
+    )
 
     parser = argparse.ArgumentParser(
         prog="fnb-pipeline",
@@ -42,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_generator_args(generate_parser)
 
     bronze_parser = subparsers.add_parser(
-        "bronze", parents=[common], help="Ingest raw CSVs into bronze Parquet"
+        "bronze", parents=[common], help="Ingest raw CSVs into the bronze layer"
     )
     bronze_parser.add_argument("--run-date", default=None, help="Ingestion date (YYYY-MM-DD)")
 
@@ -61,22 +72,78 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Reuse existing raw CSVs instead of regenerating them",
     )
+
+    history_parser = subparsers.add_parser(
+        "history",
+        parents=[common],
+        help="Show Delta table version history (requires --format delta)",
+    )
+    history_parser.add_argument("table", help="Table name like gold.menu_engineering")
+    history_parser.add_argument("--limit", type=int, default=20)
+
+    show_parser = subparsers.add_parser(
+        "show",
+        parents=[common],
+        help="Print rows from a Delta table or a historical version (requires --format delta)",
+    )
+    show_parser.add_argument("table", help="Table name like gold.menu_engineering")
+    show_parser.add_argument(
+        "--version", type=int, default=None, help="Delta version to read (time travel)"
+    )
+    show_parser.add_argument("--limit", type=int, default=20)
+
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    logging.getLogger("py4j").setLevel(logging.WARNING)
-    logging.getLogger("org.apache.spark").setLevel(logging.WARNING)
-
+def _resolve_config(args: argparse.Namespace) -> PipelineConfig:
     config = get_config()
-    if args.data_dir:
+    if getattr(args, "data_dir", None):
         config = config.with_data_dir(args.data_dir)
+    if getattr(args, "storage_format", None):
+        config = config.with_format(args.storage_format)
+    return config
 
+
+def _cmd_delta_table(spark, args: argparse.Namespace, config: PipelineConfig) -> int:
+    if not config.is_delta:
+        raise ValueError(
+            f"`{args.command}` requires Delta tables: pass --format delta "
+            "or set FNB_STORAGE_FORMAT=delta"
+        )
+    path = resolve_table_path(config, args.table)
+    if args.command == "history":
+        versions = delta_history(spark, path, limit=args.limit)
+        print(
+            json.dumps(
+                {"table": args.table, "path": str(path), "history": versions},
+                indent=2,
+                default=str,
+            )
+        )
+        return 0
+
+    df = (
+        read_delta_version(spark, path, args.version)
+        if args.version is not None
+        else read_table(spark, path, config)
+    )
+    rows = [row.asDict(recursive=True) for row in df.limit(args.limit).collect()]
+    print(
+        json.dumps(
+            {
+                "table": args.table,
+                "path": str(path),
+                "version_as_of": args.version,
+                "rows": rows,
+            },
+            indent=2,
+            default=str,
+        )
+    )
+    return 0
+
+
+def _dispatch(args: argparse.Namespace, config: PipelineConfig) -> int:
     if args.command == "generate":
         from fnb_pipeline.generate import generate_raw_data
 
@@ -91,7 +158,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "run-all":
-        output: dict[str, object] = {"data_dir": str(config.data_dir)}
+        output: dict[str, object] = {
+            "data_dir": str(config.data_dir),
+            "storage_format": config.storage_format,
+        }
         if not args.skip_generate:
             from fnb_pipeline.generate import generate_raw_data
 
@@ -104,7 +174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             output["generated"] = generated.to_dict()
 
-        spark = build_spark()
+        spark = build_spark(enable_delta=config.is_delta)
         try:
             output["lakehouse"] = run_lakehouse(spark, config, run_date=args.run_date)
         finally:
@@ -112,7 +182,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(output, indent=2, default=str))
         return 0
 
-    spark = build_spark()
+    if args.command in {"history", "show"}:
+        if not config.is_delta:
+            raise ValueError(
+                f"`{args.command}` requires Delta tables: pass --format delta "
+                "or set FNB_STORAGE_FORMAT=delta"
+            )
+        spark = build_spark(enable_delta=True)
+        try:
+            return _cmd_delta_table(spark, args, config)
+        finally:
+            spark.stop()
+
+    spark = build_spark(enable_delta=config.is_delta)
     try:
         if args.command == "bronze":
             result: dict[str, object] = {
@@ -129,6 +211,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(json.dumps({"data_dir": str(config.data_dir), **result}, indent=2))
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    logging.getLogger("py4j").setLevel(logging.WARNING)
+    logging.getLogger("org.apache.spark").setLevel(logging.WARNING)
+
+    config = _resolve_config(args)
+    try:
+        return _dispatch(args, config)
+    except Exception as exc:  # noqa: BLE001 - CLI should return a clean non-zero exit
+        logger.error("%s", exc)
+        return 1
 
 
 if __name__ == "__main__":
